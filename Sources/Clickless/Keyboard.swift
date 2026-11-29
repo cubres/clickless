@@ -112,12 +112,18 @@ enum FnKeyMode {
 
     /// Top row becomes F1...F12 (only if it was in media mode). The restore marker is
     /// written first, so a crash at any point is repaired on the next launch.
+    /// True while the top row sends real F1...F12 (switched by us, or already set by you).
+    static private(set) var fKeysActive = false
+
     static func useStandardKeys() {
-        guard !switched, get() == 0 else { return }
+        let mode = get()
+        fKeysActive = mode == 1
+        guard !switched, mode == 0 else { return }
         UserDefaults.standard.set(true, forKey: pendingKey)
         UserDefaults.standard.synchronize()
         if set(1) {
             switched = true
+            fKeysActive = true
         } else {
             UserDefaults.standard.removeObject(forKey: pendingKey)
         }
@@ -125,6 +131,7 @@ enum FnKeyMode {
 
     static func restore() {
         guard switched else { return }
+        fKeysActive = false
         if set(0) || set(0) {
             switched = false
             UserDefaults.standard.removeObject(forKey: pendingKey)

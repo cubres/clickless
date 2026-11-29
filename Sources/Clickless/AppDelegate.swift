@@ -28,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                app.processIdentifier != getpid() { self?.lastFrontApp = app }
         }
         lastFrontApp = NSWorkspace.shared.frontmostApplication
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        print("\(Date()) Clickless \(version) started, accessibility trusted: \(AXIsProcessTrusted())")
+        fflush(stdout)
         startWhenTrusted()
         if CommandLine.arguments.contains("--show") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { ClickMode.shared.enter() }
@@ -210,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "RunAtLoad": true,
             "KeepAlive": ["SuccessfulExit": false],
             "ProcessType": "Interactive",
+            "StandardOutPath": FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Clickless.log").path,
             "LimitLoadToSessionType": "Aqua",
         ]
         try? FileManager.default.createDirectory(at: launchAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -21,7 +21,15 @@ final class Overlay {
     }
 
     private var surfaces: [Surface] = []
-    private var hintLayers: [Int: (layer: CALayer, hint: Hint)] = [:]
+    private struct Shown {
+        let layer: CALayer
+        var hint: Hint
+        var rect: CGRect
+        let surface: Int
+    }
+
+    private var hintLayers: [Int: Shown] = [:]
+    private var hudText = ""
     private var hud: CALayer?
     private var shown = false
     private var generation = 0
@@ -90,19 +98,20 @@ final class Overlay {
         shown = true
     }
 
-    func show(_ hints: [Hint], page: Int, pages: Int, legend: Bool, menuMode: Bool, focusScreen: CGRect) {
+    /// Updates the labels in place: a label whose key and look are unchanged stays put (or
+    /// just moves), only new labels fade in, removed ones disappear. No full redraw, so
+    /// rescans after a click do not blink. `pop` adds the scale-in used when click mode opens.
+    func show(_ hints: [Hint], page: Int, pages: Int, legend: Bool, menuMode: Bool, focusScreen: CGRect, pop: Bool) {
         begin()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hintLayers.values.forEach { $0.layer.removeFromSuperlayer() }
-        hintLayers = [:]
         var placed: [CGRect] = []
+        var desired: [(Hint, CGRect, Int, CGSize)] = []
         let sorted = hints.sorted { ($0.target.anchor.y, $0.target.anchor.x) < ($1.target.anchor.y, $1.target.anchor.x) }
         for h in sorted {
-            let (image, size) = Self.labelImage(h.key.label, icon: h.target.hiddenDock ? h.target.icon : nil, tint: tint)
+            let size = Self.labelSize(h.key.label, icon: h.target.hiddenDock)
             var rect = CGRect(x: h.target.anchor.x - size.width / 2, y: h.target.anchor.y - size.height / 2,
                               width: size.width, height: size.height)
-            guard let s = surface(for: rect.center) else { continue }
+            guard let si = surfaceIndex(for: rect.center) else { continue }
+            let s = surfaces[si]
             rect = Self.clamp(rect, to: s.axFrame.insetBy(dx: 2, dy: 2))
             var tries = 0
             while tries < 6, let other = placed.first(where: { $0.insetBy(dx: 1, dy: 1).intersects(rect) }) {
@@ -111,27 +120,45 @@ final class Overlay {
                 tries += 1
             }
             placed.append(rect)
-            let layer = CALayer()
-            layer.contents = image
-            layer.contentsScale = s.screen.backingScaleFactor
-            layer.contentsGravity = .resize
+            desired.append((h, rect, si, size))
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var next: [Int: Shown] = [:]
+        var fresh: [CALayer] = []
+        for (h, rect, si, size) in desired {
+            let s = surfaces[si]
+            if var old = hintLayers.removeValue(forKey: h.key.index) {
+                let sameLook = old.surface == si && old.hint.target.hiddenDock == h.target.hiddenDock
+                    && (!h.target.hiddenDock || old.hint.target.appBundle == h.target.appBundle)
+                if sameLook {
+                    if old.rect != rect { old.layer.frame = local(rect, s); old.rect = rect }
+                    old.hint = h
+                    next[h.key.index] = old
+                    continue
+                }
+                old.layer.removeFromSuperlayer()
+            }
+            let layer = makeLayer(h, size: size, on: s)
             layer.frame = local(rect, s)
-            layer.shadowColor = NSColor.black.cgColor
-            layer.shadowOpacity = 0.3
-            layer.shadowRadius = 2
-            layer.shadowOffset = CGSize(width: 0, height: -1)
-            layer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
             s.root.addSublayer(layer)
-            hintLayers[h.key.index] = (layer, h)
+            fresh.append(layer)
+            next[h.key.index] = Shown(layer: layer, hint: h, rect: rect, surface: si)
         }
+        hintLayers.values.forEach { $0.layer.removeFromSuperlayer() }
+        hintLayers = next
         CATransaction.commit()
-        // Gentle pop-in.
-        for (_, v) in hintLayers {
-            let a = CABasicAnimation(keyPath: "opacity"); a.fromValue = 0; a.toValue = 1; a.duration = 0.12
-            let b = CABasicAnimation(keyPath: "transform.scale"); b.fromValue = 0.82; b.toValue = 1; b.duration = 0.14
-            b.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            v.layer.add(a, forKey: "in"); v.layer.add(b, forKey: "pop")
+        for layer in fresh {
+            let a = CABasicAnimation(keyPath: "opacity"); a.fromValue = 0; a.toValue = 1; a.duration = pop ? 0.12 : 0.09
+            layer.add(a, forKey: "in")
+            if pop {
+                let b = CABasicAnimation(keyPath: "transform.scale"); b.fromValue = 0.82; b.toValue = 1; b.duration = 0.14
+                b.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(b, forKey: "pop")
+            }
         }
+
         var first: [String] = []
         if menuMode { first.append("Menu") }
         if pages > 1 { first.append("page \(page + 1) of \(pages) · space for more") }
@@ -144,7 +171,26 @@ final class Overlay {
         setHUD(lines.joined(separator: "\n"), on: focusScreen)
     }
 
+    private func makeLayer(_ h: Hint, size: CGSize, on s: Surface) -> CALayer {
+        let layer = CALayer()
+        layer.contents = Self.labelImage(h.key.label, icon: h.target.hiddenDock ? h.target.icon : nil, tint: tint).0
+        layer.contentsScale = s.screen.backingScaleFactor
+        layer.contentsGravity = .resize
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = 0.3
+        layer.shadowRadius = 2
+        layer.shadowOffset = CGSize(width: 0, height: -1)
+        layer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+        return layer
+    }
+
+    private func surfaceIndex(for p: CGPoint) -> Int? {
+        surfaces.firstIndex { $0.axFrame.contains(p) } ?? (surfaces.isEmpty ? nil : 0)
+    }
+
     func setHUD(_ text: String, on focusScreen: CGRect) {
+        if text == hudText && (hud != nil || text.isEmpty) { return }
+        hudText = text
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hud?.removeFromSuperlayer()
@@ -179,29 +225,14 @@ final class Overlay {
         CATransaction.commit()
     }
 
-    /// The pressed label pops, the rest fade (a rescan follows). Only these layers are
-    /// removed afterwards, so labels from a fast rescan are not wiped.
+    /// A short pulse on the pressed label. Everything else stays where it is; the rescan
+    /// that follows only changes what actually changed.
     func flash(_ keyIndex: Int) {
-        let old = hintLayers
-        hintLayers = [:]
-        for (idx, v) in old {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 1; fade.toValue = 0
-            fade.duration = idx == keyIndex ? 0.22 : 0.1
-            fade.fillMode = .forwards; fade.isRemovedOnCompletion = false
-            v.layer.add(fade, forKey: "out")
-            if idx == keyIndex {
-                let s = CABasicAnimation(keyPath: "transform.scale"); s.fromValue = 1; s.toValue = 1.45; s.duration = 0.22
-                s.fillMode = .forwards; s.isRemovedOnCompletion = false
-                v.layer.add(s, forKey: "pop")
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            old.values.forEach { $0.layer.removeFromSuperlayer() }
-            CATransaction.commit()
-        }
+        guard let v = hintLayers[keyIndex] else { return }
+        let s = CABasicAnimation(keyPath: "transform.scale")
+        s.fromValue = 1; s.toValue = 1.3; s.duration = 0.09; s.autoreverses = true
+        s.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        v.layer.add(s, forKey: "pulse")
     }
 
     func clearHints() {
@@ -231,6 +262,7 @@ final class Overlay {
             guard let self, self.generation == gen else { return }
             self.clearHints()
             self.setHUD("", on: .zero)
+            self.hudText = ""
             self.surfaces.forEach { $0.panel.orderOut(nil); $0.root.removeAllAnimations(); $0.root.opacity = 1 }
         }
     }
@@ -242,6 +274,12 @@ final class Overlay {
         if let d = base.fontDescriptor.withDesign(.rounded) { return NSFont(descriptor: d, size: 12) ?? base }
         return base
     }()
+
+    static func labelSize(_ text: String, icon: Bool) -> CGSize {
+        let ts = (text as NSString).size(withAttributes: [.font: font])
+        let h: CGFloat = 19
+        return CGSize(width: max(h, ceil(ts.width) + 10 + (icon ? 17 : 0)), height: h)
+    }
 
     static func labelImage(_ text: String, icon: NSImage?, tint: NSColor) -> (NSImage, CGSize) {
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: tint]
