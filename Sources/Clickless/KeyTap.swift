@@ -33,6 +33,18 @@ final class KeyTap {
         return true
     }
 
+    /// Health check: re-enable a disabled tap, or rebuild it if that fails.
+    func ensureRunning() {
+        guard let t = tap else { start(); return }
+        if CGEvent.tapIsEnabled(tap: t) { return }
+        CGEvent.tapEnable(tap: t, enable: true)
+        if !CGEvent.tapIsEnabled(tap: t) {
+            CFMachPortInvalidate(t)
+            tap = nil
+            start()
+        }
+    }
+
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {

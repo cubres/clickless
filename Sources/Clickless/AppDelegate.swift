@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var permissionTimer: Timer?
     private var extrasTimer: Timer?
+    private var tapTimer: Timer?
     private var lastFrontApp: NSRunningApplication?
     private let launchAgentLabel = "io.github.cubres.clickless"
 
@@ -52,6 +53,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             src.resume()
             signalSources.append(src)
         }
+        // Crashes: put the media keys back, then let the default handler run.
+        for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE] {
+            signal(sig) { s in
+                FnKeyMode.emergencyRestore()
+                signal(s, SIG_DFL)
+                raise(s)
+            }
+        }
     }
 
     // MARK: permission
@@ -81,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Build the heatmap, find status-item owners, and switch on Chromium/Electron accessibility early.
     private func warmUp() {
         let mode = ClickMode.shared
+        // Re-arm the key tap if macOS ever turns it off and does not let us turn it back on.
+        tapTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in KeyTap.shared.ensureRunning() }
         DispatchQueue.global(qos: .utility).async {
             mode.scanner.refreshExtrasOwners()
             for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {

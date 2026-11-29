@@ -110,24 +110,35 @@ enum FnKeyMode {
         return IOHIDSetParameter(connect, kIOHIDFKeyModeKey as CFString, &v, IOByteCount(MemoryLayout<UInt32>.size)) == KERN_SUCCESS
     }
 
-    /// Top row becomes F1...F12 (only if it was in media mode).
+    /// Top row becomes F1...F12 (only if it was in media mode). The restore marker is
+    /// written first, so a crash at any point is repaired on the next launch.
     static func useStandardKeys() {
-        guard !switched, get() == 0, set(1) else { return }
-        switched = true
+        guard !switched, get() == 0 else { return }
         UserDefaults.standard.set(true, forKey: pendingKey)
+        UserDefaults.standard.synchronize()
+        if set(1) {
+            switched = true
+        } else {
+            UserDefaults.standard.removeObject(forKey: pendingKey)
+        }
     }
 
     static func restore() {
         guard switched else { return }
-        set(0)
-        switched = false
-        UserDefaults.standard.removeObject(forKey: pendingKey)
+        if set(0) || set(0) {
+            switched = false
+            UserDefaults.standard.removeObject(forKey: pendingKey)
+        }
+    }
+
+    /// From a crash signal handler: no allocation-heavy work, just put the keys back.
+    static func emergencyRestore() {
+        if switched { _ = set(0) }
     }
 
     /// After a crash during click mode, put the media keys back.
     static func recoverAfterCrash() {
-        if UserDefaults.standard.bool(forKey: pendingKey) {
-            set(0)
+        if UserDefaults.standard.bool(forKey: pendingKey), set(0) {
             UserDefaults.standard.removeObject(forKey: pendingKey)
         }
     }
