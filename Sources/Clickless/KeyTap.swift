@@ -116,6 +116,7 @@ final class KeyTap {
             return nil
         }
         if let idx = Keyboard.index(forKeyCode: CGKeyCode(code)) {
+            ClickMode.log("tap keyDown code=\(code) idx=\(idx) repeat=\(repeating) src=\(event.getIntegerValueField(.eventSourceStateID)) pid=\(event.getIntegerValueField(.eventSourceUnixProcessID))")
             swallowUps.insert(code)
             if !repeating { DispatchQueue.main.async { mode.hintKey(idx, flags: mods) } }
             return nil
@@ -137,9 +138,12 @@ final class KeyTap {
     /// Top-row keys in media mode (fallback when the F-key switch is not in effect).
     private func media(_ event: CGEvent, _ mode: ClickMode) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
-        guard mode.active, let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return pass }
+        // While the top row sends real F-keys, media events come from somewhere else
+        // (fn + key, brightness or volume software): never treat them as label keys.
+        guard mode.active, !FnKeyMode.fKeysActive, let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return pass }
         let keyType = (ns.data1 & 0xFFFF_0000) >> 16
         let state = (ns.data1 & 0xFF00) >> 8
+        ClickMode.log("tap media type=\(keyType) state=\(state) data1=\(ns.data1) pid=\(event.getIntegerValueField(.eventSourceUnixProcessID))")
         guard let idx = Keyboard.index(forMediaKey: keyType) else { return pass }
         if state == 0xA {
             if swallowMedia.insert(keyType).inserted {

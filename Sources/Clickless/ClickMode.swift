@@ -17,7 +17,11 @@ final class ClickMode {
     private var sessionKeys: [String: Int] = [:]  // signature -> key, keeps keys stable between rescans
     private var scanGeneration = 0
     private var scanning = false
-    private var queuedKey: (index: Int, flags: CGEventFlags, time: CFAbsoluteTime)?
+    private var queuedKey: (index: Int, flags: CGEventFlags, time: CFAbsoluteTime, expect: String?)?
+    /// After a click the labels still show the old screen until the next scan lands.
+    private var awaitingRescan = false
+    private var pendingFull = false
+    private var resetPage = true
     private var lastPress: (index: Int, point: CGPoint, right: Bool, flags: CGEventFlags, time: CFAbsoluteTime)?
     private var idleTimer: Timer?
     private var observer: AXObserver?
@@ -63,6 +67,8 @@ final class ClickMode {
         lastPress = nil
         queuedKey = nil
         presentedOnce = false
+        awaitingRescan = false
+        resetPage = true
         Settings.shared.activations += 1
         showLegend = Settings.shared.activations <= 25
         scanner.includeOtherWindows = Settings.shared.includeOtherWindows
@@ -109,13 +115,14 @@ final class ClickMode {
             rescan(after: 0.25)
             return
         }
-        guard let t = current[index], !scanning else {
-            // Before the first labels of this session appear, keep the key (typed from memory:
-            // keys are sticky). Later, a key pressed while labels are refreshing is dropped,
-            // since you could not see what it would hit.
-            let queue = !presentedOnce
-            Self.log("hintKey \(index): no target (scanning=\(scanning), hints=\(current.count)) -> \(queue ? "queued" : "dropped")")
-            if queue { queuedKey = (index, flags, now) }
+        // Before the first labels of this session appear: keep the key (typed from memory,
+        // keys are sticky) and apply it to the labels when they arrive.
+        if !presentedOnce { queuedKey = (index, flags, now, nil); return }
+        guard let t = current[index] else { Self.log("hintKey \(index): no label"); return }
+        // The labels still show the screen from before the last click: act once the refresh
+        // confirms this key still points at the same thing, otherwise drop it.
+        if awaitingRescan || scanning {
+            queuedKey = (index, flags, now, t.signature)
             return
         }
         activate(t, key: index, flags: flags)
@@ -130,7 +137,9 @@ final class ClickMode {
         Self.log("activate key=\(key) \(t.kind.rawValue) \(t.role) '\(t.label)' at \(t.clickPoint) flags=\(flags.rawValue) submenu=\(t.hasSubmenu)")
         scanner.history.record(t.signature, key: key)
         overlay.flash(key)
-        current = [:]
+        awaitingRescan = true
+        resetPage = true
+        scanGeneration += 1   // results of scans started before this click are stale
         let right = flags.contains(.maskControl)
         let mods = Actions.clickFlags(flags)
         let p = t.clickPoint
@@ -188,6 +197,8 @@ final class ClickMode {
         }
         overlay.clearHints()
         current = [:]
+        awaitingRescan = true
+        resetPage = true
         rescan(after: 0.3)
     }
 
@@ -212,8 +223,14 @@ final class ClickMode {
 
     func rescan(after delay: Double, onlyIfChanged: Bool = false) {
         guard active else { return }
+        // A full rescan is already on its way (after a click): it covers this one.
+        if onlyIfChanged && pendingFull { return }
         pendingRescan?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.startScan(onlyIfChanged: onlyIfChanged) }
+        pendingFull = !onlyIfChanged
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingFull = false
+            self?.startScan(onlyIfChanged: onlyIfChanged)
+        }
         pendingRescan = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
@@ -229,17 +246,30 @@ final class ClickMode {
             DispatchQueue.main.async {
                 guard self.active, gen == self.scanGeneration else { return }
                 self.scanning = false
-                if onlyIfChanged && !self.overlay.isEmpty && Self.sameTargets(r, self.result) { return }
-                self.apply(r)
+                if !(onlyIfChanged && Self.sameTargets(r, self.result)) { self.apply(r) }
+                self.settle()
             }
         }
     }
 
     private static func sameTargets(_ a: ScanResult, _ b: ScanResult) -> Bool {
-        guard a.menuMode == b.menuMode, abs(a.targets.count - b.targets.count) <= 2 else { return false }
-        let sa = Set(a.targets.map { "\($0.signature)\(Int($0.frame.minX / 4)),\(Int($0.frame.minY / 4))" })
-        let sb = Set(b.targets.map { "\($0.signature)\(Int($0.frame.minX / 4)),\(Int($0.frame.minY / 4))" })
-        return Double(sa.symmetricDifference(sb).count) <= Double(max(sa.count, 1)) * 0.06
+        guard a.menuMode == b.menuMode, a.targets.count == b.targets.count else { return false }
+        let key = { (t: Target) in "\(t.signature)@\(Int(t.visible.minX / 3)),\(Int(t.visible.minY / 3))" }
+        return Set(a.targets.map(key)) == Set(b.targets.map(key))
+    }
+
+    /// After a scan: the labels are current again; run a key pressed in the meantime if its
+    /// label still means the same element.
+    private func settle() {
+        awaitingRescan = false
+        guard let q = queuedKey else { return }
+        queuedKey = nil
+        guard CFAbsoluteTimeGetCurrent() - q.time < 1.5, let t = current[q.index] else { return }
+        if let expect = q.expect, expect != t.signature {
+            Self.log("queued key \(q.index) dropped: label now means something else")
+            return
+        }
+        activate(t, key: q.index, flags: q.flags)
     }
 
     private func apply(_ r: ScanResult) {
@@ -247,20 +277,19 @@ final class ClickMode {
         pages = Self.assign(r, sessionKeys: sessionKeys, history: scanner.history)
         sessionKeys = [:]
         for p in pages { for h in p { sessionKeys[h.target.signature] = h.key.index } }
-        page = 0
+        if resetPage || page >= pages.count { page = 0 }
+        resetPage = false
         present()
-        if let q = queuedKey {
-            queuedKey = nil
-            if CFAbsoluteTimeGetCurrent() - q.time < 1.2, let t = current[q.index] { activate(t, key: q.index, flags: q.flags) }
-        }
     }
 
     private func present() {
+        let first = !presentedOnce
         presentedOnce = true
         let hints = pages.isEmpty ? [] : pages[page]
         current = Dictionary(hints.map { ($0.key.index, $0.target) }, uniquingKeysWith: { a, _ in a })
         overlay.show(hints, page: page, pages: pages.count, legend: showLegend, menuMode: result.menuMode,
-                     focusScreen: result.screen)
+                     focusScreen: result.screen, pop: first)
+        Self.log("present page \(page + 1)/\(pages.count) hints=\(hints.count)")
         if ProcessInfo.processInfo.environment["CLICKLESS_DEBUG"] != nil { debugDump(hints) }
     }
 
@@ -297,6 +326,7 @@ final class ClickMode {
         let akeys = keys.map { AssignKey(position: $0.position) }
         var w = AssignWeights()
         w.priority = 22
+        w.sticky = 6        // a label keeps its key across rescans unless that costs a lot
         let pages = Assigner.assign(cands, keys: akeys, weights: w)
         return pages.map { page in
             page.map { Hint(key: keys[$0.value], target: r.targets[$0.key]) }
