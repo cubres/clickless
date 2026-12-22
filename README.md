@@ -16,3 +16,7 @@ scripts/build.sh install   # builds Clickless.app into ~/Applications
 ```
 
 Swift, no dependencies, built with the Command Line Tools.
+
+## Licence
+
+[MIT](LICENSE)
